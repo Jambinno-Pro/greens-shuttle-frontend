@@ -1,10 +1,34 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import './EmailInbox.css';
 
 import API_URL from '../../../config/api';
 
+/*
+|--------------------------------------------------------------------------
+| MAILBOX CONFIGURATION
+|--------------------------------------------------------------------------
+|
+| These are the two actual Greens Shuttle mailboxes.
+|
+*/
+
+const MAILBOXES = {
+  info: {
+    key: 'info',
+    email: 'info@greensshuttle.co.za',
+    label: 'Info',
+  },
+
+  bookings: {
+    key: 'bookings',
+    email: 'bookings@greensshuttle.co.za',
+    label: 'Bookings',
+  },
+};
+
 const EmailInbox = () => {
   const [emails, setEmails] = useState([]);
+
   const [selectedEmail, setSelectedEmail] = useState(null);
   const [replyEmail, setReplyEmail] = useState(null);
 
@@ -20,78 +44,121 @@ const EmailInbox = () => {
 
   const [openingAttachment, setOpeningAttachment] = useState(null);
 
-  /* =========================================================
-     AUTHENTICATION
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | AUTHENTICATION
+  |--------------------------------------------------------------------------
+  */
+
+  const getToken = () => {
+    return localStorage.getItem('adminToken');
+  };
 
   const getAuthHeaders = () => {
-    const token = localStorage.getItem('adminToken');
+    const token = getToken();
 
     return {
-      Authorization: `Bearer ${token}`,
+      Authorization: token ? `Bearer ${token}` : '',
       'Content-Type': 'application/json',
     };
   };
 
-  /* =========================================================
-     NORMALIZE EMAIL
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | LOGIN REDIRECT
+  |--------------------------------------------------------------------------
+  */
 
-  const normalizeEmail = (email, mailbox) => {
+  const handleUnauthorized = () => {
+    localStorage.removeItem('adminToken');
+    localStorage.removeItem('adminUser');
+
+    window.location.href = '/login';
+  };
+
+  /*
+  |--------------------------------------------------------------------------
+  | NORMALIZE EMAIL
+  |--------------------------------------------------------------------------
+  */
+
+  const normalizeEmail = (email, requestedMailbox) => {
+    /*
+     * Always trust the mailbox requested from the API call.
+     *
+     * This prevents an IMAP UID such as "265" from causing
+     * duplicate IDs between info and bookings.
+     */
+
+    const mailbox = requestedMailbox === 'bookings' ? 'bookings' : 'info';
+
+    const originalId = email?.id ?? email?.uid ?? `${mailbox}-${Date.now()}-${Math.random()}`;
+
     return {
       ...email,
 
-      /*
-       * IMAP UIDs can be identical between the two mailboxes.
-       * Prefixing with mailbox creates a unique frontend ID.
-       */
-      id: `${mailbox}-${email.id}`,
+      id: `${mailbox}-${originalId}`,
 
-      originalId: email.id,
+      originalId: String(originalId),
+
+      uid: email?.uid ?? originalId,
 
       mailbox,
 
-      status: email.status === 'read' || email.status === 'unread' ? email.status : 'unread',
+      mailboxEmail: MAILBOXES[mailbox].email,
 
-      attachments: Array.isArray(email.attachments) ? email.attachments : [],
+      status: email?.status === 'read' || email?.status === 'unread' ? email.status : 'unread',
+
+      attachments: Array.isArray(email?.attachments) ? email.attachments : [],
     };
   };
 
-  /* =========================================================
-     LOAD ONE MAILBOX
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | LOAD ONE MAILBOX
+  |--------------------------------------------------------------------------
+  */
 
-  const loadMailbox = async (mailbox) => {
-    const token = localStorage.getItem('adminToken');
+  const loadMailbox = useCallback(async (mailbox) => {
+    const token = getToken();
 
     if (!token) {
+      handleUnauthorized();
+
       throw new Error('Authentication required. Please sign in again.');
     }
 
-    const response = await fetch(
-      `${API_URL}/api/emails/inbox?mailbox=${encodeURIComponent(mailbox)}`,
-      {
-        method: 'GET',
-        headers: getAuthHeaders(),
-      }
-    );
+    /*
+     * Only allow the two supported mailboxes.
+     */
 
-    /* =======================================================
-       AUTHENTICATION ERROR
-    ======================================================= */
+    if (!MAILBOXES[mailbox]) {
+      throw new Error(`Invalid mailbox: ${mailbox}`);
+    }
+
+    const endpoint = `${API_URL}/api/emails/inbox?mailbox=${encodeURIComponent(mailbox)}`;
+
+    console.log(`Loading ${mailbox} mailbox:`, endpoint);
+
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      headers: getAuthHeaders(),
+      cache: 'no-store',
+    });
+
+    /*
+     * AUTH ERROR
+     */
 
     if (response.status === 401) {
-      localStorage.removeItem('adminToken');
-      localStorage.removeItem('adminUser');
-
-      window.location.href = '/login';
+      handleUnauthorized();
 
       throw new Error('Your session has expired. Please sign in again.');
     }
 
-    /* =======================================================
-       BACKEND ERROR
-    ======================================================= */
+    /*
+     * BACKEND ERROR
+     */
 
     if (!response.ok) {
       let message = `Unable to load ${mailbox} inbox.`;
@@ -99,69 +166,140 @@ const EmailInbox = () => {
       try {
         const data = await response.json();
 
-        if (data?.message) {
-          message = data.message;
-        }
+        message = data?.message || data?.error || message;
       } catch {
-        // Ignore invalid JSON
+        // Ignore invalid JSON.
       }
 
       throw new Error(message);
     }
 
-    /* =======================================================
-       RESPONSE
-    ======================================================= */
+    /*
+     * READ RESPONSE
+     */
 
     const data = await response.json();
 
-    if (!Array.isArray(data.emails)) {
+    console.log(`${mailbox} mailbox response:`, data);
+
+    if (!data || !Array.isArray(data.emails)) {
       return [];
     }
 
+    /*
+     * Normalize every email using the mailbox we requested.
+     */
+
     return data.emails.map((email) => normalizeEmail(email, mailbox));
-  };
+  }, []);
 
-  /* =========================================================
-     LOAD BOTH INBOXES
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | LOAD BOTH MAILBOXES
+  |--------------------------------------------------------------------------
+  */
 
-  const loadInbox = async () => {
+  const loadInbox = useCallback(async () => {
     try {
       setLoading(true);
       setError('');
-      setSuccess('');
 
-      const [infoEmails, bookingsEmails] = await Promise.all([
+      /*
+       * IMPORTANT:
+       *
+       * These are intentionally two separate requests.
+       *
+       * 1. info@greensshuttle.co.za
+       * 2. bookings@greensshuttle.co.za
+       */
+
+      const [infoResult, bookingsResult] = await Promise.allSettled([
         loadMailbox('info'),
         loadMailbox('bookings'),
       ]);
 
+      let infoEmails = [];
+      let bookingsEmails = [];
+
+      /*
+       * INFO MAILBOX
+       */
+
+      if (infoResult.status === 'fulfilled') {
+        infoEmails = infoResult.value;
+      } else {
+        console.error('Info mailbox error:', infoResult.reason);
+      }
+
+      /*
+       * BOOKINGS MAILBOX
+       */
+
+      if (bookingsResult.status === 'fulfilled') {
+        bookingsEmails = bookingsResult.value;
+      } else {
+        console.error('Bookings mailbox error:', bookingsResult.reason);
+      }
+
+      /*
+       * Combine both mailboxes.
+       */
+
       const combinedEmails = [...infoEmails, ...bookingsEmails].sort(
-        (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
       );
 
       setEmails(combinedEmails);
+
+      /*
+       * Only show an error if BOTH mailboxes failed.
+       */
+
+      if (infoResult.status === 'rejected' && bookingsResult.status === 'rejected') {
+        const infoError = infoResult.reason?.message || 'Info mailbox failed.';
+
+        const bookingsError = bookingsResult.reason?.message || 'Bookings mailbox failed.';
+
+        setError(`Unable to load email inboxes. Info: ${infoError} Bookings: ${bookingsError}`);
+
+        return;
+      }
+
+      /*
+       * If only one mailbox failed, keep the working mailbox visible.
+       */
+
+      if (infoResult.status === 'rejected') {
+        setError(`Info mailbox could not be loaded. Bookings emails are still available.`);
+      }
+
+      if (bookingsResult.status === 'rejected') {
+        setError(`Bookings mailbox could not be loaded. Info emails are still available.`);
+      }
     } catch (err) {
-      console.error('Inbox error:', err);
+      console.error('Inbox loading error:', err);
 
       setError(err?.message || 'Unable to load inbox emails.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [loadMailbox]);
 
-  /* =========================================================
-     INITIAL LOAD
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | INITIAL LOAD
+  |--------------------------------------------------------------------------
+  */
 
   useEffect(() => {
     loadInbox();
-  }, []);
+  }, [loadInbox]);
 
-  /* =========================================================
-     FILTER EMAILS
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | FILTER EMAILS
+  |--------------------------------------------------------------------------
+  */
 
   const filteredEmails = useMemo(() => {
     const searchText = search.trim().toLowerCase();
@@ -188,21 +326,37 @@ const EmailInbox = () => {
         matchesFilter = email.attachments.length > 0;
       }
 
+      if (filter === 'info') {
+        matchesFilter = email.mailbox === 'info';
+      }
+
+      if (filter === 'bookings') {
+        matchesFilter = email.mailbox === 'bookings';
+      }
+
       return matchesSearch && matchesFilter;
     });
   }, [emails, search, filter]);
 
-  /* =========================================================
-     STATISTICS
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | STATISTICS
+  |--------------------------------------------------------------------------
+  */
 
   const unreadCount = emails.filter((email) => email.status === 'unread').length;
 
   const attachmentCount = emails.filter((email) => email.attachments.length > 0).length;
 
-  /* =========================================================
-     DATE FORMAT
-  ========================================================= */
+  const infoCount = emails.filter((email) => email.mailbox === 'info').length;
+
+  const bookingsCount = emails.filter((email) => email.mailbox === 'bookings').length;
+
+  /*
+  |--------------------------------------------------------------------------
+  | DATE FORMAT
+  |--------------------------------------------------------------------------
+  */
 
   const formatDate = (date) => {
     if (!date) return '-';
@@ -238,9 +392,11 @@ const EmailInbox = () => {
     });
   };
 
-  /* =========================================================
-     OPEN CUSTOMER EMAIL
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | OPEN EMAIL
+  |--------------------------------------------------------------------------
+  */
 
   const openEmail = (email) => {
     setError('');
@@ -251,11 +407,6 @@ const EmailInbox = () => {
       status: 'read',
     });
 
-    /*
-     * Update frontend state immediately.
-     *
-     * The actual IMAP mailbox remains the source of truth.
-     */
     if (email.status === 'unread') {
       setEmails((currentEmails) =>
         currentEmails.map((item) =>
@@ -270,17 +421,21 @@ const EmailInbox = () => {
     }
   };
 
-  /* =========================================================
-     CLOSE CUSTOMER EMAIL
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | CLOSE EMAIL
+  |--------------------------------------------------------------------------
+  */
 
   const closeEmail = () => {
     setSelectedEmail(null);
   };
 
-  /* =========================================================
-     GET CUSTOMER EMAIL
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | GET RECIPIENT
+  |--------------------------------------------------------------------------
+  */
 
   const getRecipientEmail = (email) => {
     if (!email) return '';
@@ -288,34 +443,33 @@ const EmailInbox = () => {
     return String(email.email || email.senderEmail || email.from || email.sender || '').trim();
   };
 
-  /* =========================================================
-     OPEN INCOMING ATTACHMENT
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | GET MAILBOX ADDRESS
+  |--------------------------------------------------------------------------
+  */
+
+  const getMailboxAddress = (mailbox) => {
+    return MAILBOXES[mailbox]?.email || MAILBOXES.info.email;
+  };
+
+  /*
+  |--------------------------------------------------------------------------
+  | OPEN ATTACHMENT
+  |--------------------------------------------------------------------------
+  */
 
   const openAttachment = async (email, attachment, index) => {
     if (!email || !attachment) {
       return;
     }
 
-    const token = localStorage.getItem('adminToken');
+    const token = getToken();
 
     if (!token) {
-      setError('Authentication required. Please sign in again.');
-
-      window.location.href = '/login';
-
+      handleUnauthorized();
       return;
     }
-
-    /*
-     * The new backend returns:
-     *
-     * attachment.viewUrl
-     *
-     * The attachment itself stays on the mail server.
-     *
-     * We fetch it only when the administrator clicks it.
-     */
 
     if (!attachment.viewUrl) {
       setError('This attachment cannot be opened because no attachment URL was provided.');
@@ -323,10 +477,11 @@ const EmailInbox = () => {
       return;
     }
 
-    const attachmentKey = attachment.id || `${email.originalId}-${index}`;
+    const attachmentKey = attachment.id || `${email.mailbox}-${email.originalId}-${index}`;
 
     try {
       setOpeningAttachment(attachmentKey);
+
       setError('');
 
       const attachmentUrl = attachment.viewUrl.startsWith('http')
@@ -338,24 +493,13 @@ const EmailInbox = () => {
         headers: {
           Authorization: `Bearer ${token}`,
         },
+        cache: 'no-store',
       });
 
-      /* =====================================================
-         AUTHENTICATION ERROR
-      ===================================================== */
-
       if (response.status === 401) {
-        localStorage.removeItem('adminToken');
-        localStorage.removeItem('adminUser');
-
-        window.location.href = '/login';
-
+        handleUnauthorized();
         return;
       }
-
-      /* =====================================================
-         BACKEND ERROR
-      ===================================================== */
 
       if (!response.ok) {
         let message = 'Unable to open attachment.';
@@ -363,37 +507,20 @@ const EmailInbox = () => {
         try {
           const data = await response.json();
 
-          if (data?.message) {
-            message = data.message;
-          }
+          message = data?.message || data?.error || message;
         } catch {
-          // Response may be binary/non-JSON.
+          // Ignore invalid JSON.
         }
 
         throw new Error(message);
       }
 
-      /* =====================================================
-         CREATE TEMPORARY BROWSER URL
-      ===================================================== */
-
       const blob = await response.blob();
 
       const objectUrl = window.URL.createObjectURL(blob);
 
-      /*
-       * Open in a new browser tab.
-       *
-       * The browser decides how to display the file:
-       * - PDF → PDF viewer
-       * - Image → image viewer
-       * - Browser-supported document → viewer/download
-       */
       const newWindow = window.open(objectUrl, '_blank', 'noopener,noreferrer');
 
-      /*
-       * Some browsers may block window.open.
-       */
       if (!newWindow) {
         const link = document.createElement('a');
 
@@ -402,14 +529,11 @@ const EmailInbox = () => {
         link.rel = 'noreferrer';
 
         document.body.appendChild(link);
+
         link.click();
         link.remove();
       }
 
-      /*
-       * Keep the temporary object URL alive briefly,
-       * then release it.
-       */
       setTimeout(() => {
         window.URL.revokeObjectURL(objectUrl);
       }, 60000);
@@ -422,9 +546,11 @@ const EmailInbox = () => {
     }
   };
 
-  /* =========================================================
-     OPEN REPLY POPUP
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | OPEN REPLY
+  |--------------------------------------------------------------------------
+  */
 
   const openReply = (email) => {
     setError('');
@@ -438,17 +564,6 @@ const EmailInbox = () => {
       return;
     }
 
-    /*
-     * Keep the complete original email object.
-     *
-     * The reply needs:
-     * - customer email
-     * - customer name
-     * - subject
-     * - mailbox
-     * - original message
-     */
-
     setReplyEmail({
       ...email,
       email: recipient,
@@ -458,9 +573,11 @@ const EmailInbox = () => {
     setSelectedEmail(null);
   };
 
-  /* =========================================================
-     CLOSE REPLY POPUP
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | CLOSE REPLY
+  |--------------------------------------------------------------------------
+  */
 
   const closeReply = () => {
     if (sendingReply) return;
@@ -469,9 +586,11 @@ const EmailInbox = () => {
     setReplyMessage('');
   };
 
-  /* =========================================================
-     SEND REPLY
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | SEND REPLY
+  |--------------------------------------------------------------------------
+  */
 
   const sendReply = async (event) => {
     event.preventDefault();
@@ -484,12 +603,20 @@ const EmailInbox = () => {
 
     if (!recipient) {
       setError('Recipient email is required.');
+
       return;
     }
 
     if (!replyMessage.trim()) {
       setError('Please enter a message before sending.');
 
+      return;
+    }
+
+    const token = getToken();
+
+    if (!token) {
+      handleUnauthorized();
       return;
     }
 
@@ -501,14 +628,14 @@ const EmailInbox = () => {
       const subject = `Re: ${replyEmail.subject || 'Your email'}`;
 
       /*
-       * Replies come from the same mailbox that received
-       * the customer's original email.
+       * IMPORTANT:
+       *
+       * Reply from the mailbox where the
+       * customer originally contacted us.
        */
 
       const from =
-        replyEmail.mailbox === 'bookings'
-          ? 'bookings@greensshuttle.co.za'
-          : 'info@greensshuttle.co.za';
+        replyEmail.mailbox === 'bookings' ? MAILBOXES.bookings.email : MAILBOXES.info.email;
 
       const response = await fetch(`${API_URL}/api/emails/send`, {
         method: 'POST',
@@ -519,25 +646,14 @@ const EmailInbox = () => {
           subject,
           message: replyMessage.trim(),
           from,
+          mailbox: replyEmail.mailbox,
         }),
       });
 
-      /* =====================================================
-         AUTHENTICATION ERROR
-      ===================================================== */
-
       if (response.status === 401) {
-        localStorage.removeItem('adminToken');
-        localStorage.removeItem('adminUser');
-
-        window.location.href = '/login';
-
+        handleUnauthorized();
         return;
       }
-
-      /* =====================================================
-         READ RESPONSE
-      ===================================================== */
 
       let data = {};
 
@@ -547,22 +663,14 @@ const EmailInbox = () => {
         data = {};
       }
 
-      /* =====================================================
-         BACKEND ERROR
-      ===================================================== */
-
       if (!response.ok) {
         throw new Error(data?.message || data?.error || 'Unable to send reply.');
       }
 
-      /* =====================================================
-         SUCCESS
-      ===================================================== */
-
       setReplyEmail(null);
       setReplyMessage('');
 
-      setSuccess('Reply sent successfully.');
+      setSuccess(`Reply sent successfully from ${from}.`);
 
       setTimeout(() => {
         setSuccess('');
@@ -576,29 +684,31 @@ const EmailInbox = () => {
     }
   };
 
-  /* =========================================================
-     LOADING
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | LOADING
+  |--------------------------------------------------------------------------
+  */
 
   if (loading) {
     return (
       <div className="email-inbox-loading">
         <div className="email-inbox-spinner"></div>
 
-        <p>Loading inbox...</p>
+        <p>Loading info and bookings emails...</p>
       </div>
     );
   }
 
-  /* =========================================================
-     PAGE
-  ========================================================= */
+  /*
+  |--------------------------------------------------------------------------
+  | PAGE
+  |--------------------------------------------------------------------------
+  */
 
   return (
     <main className="email-inbox-page">
-      {/* =====================================================
-          HEADER
-      ====================================================== */}
+      {/* HEADER */}
 
       <section className="email-inbox-header">
         <div className="email-inbox-header-content">
@@ -619,9 +729,7 @@ const EmailInbox = () => {
         </button>
       </section>
 
-      {/* =====================================================
-          SUCCESS
-      ====================================================== */}
+      {/* SUCCESS */}
 
       {success && (
         <div className="email-inbox-success">
@@ -635,9 +743,7 @@ const EmailInbox = () => {
         </div>
       )}
 
-      {/* =====================================================
-          ERROR
-      ====================================================== */}
+      {/* ERROR */}
 
       {error && (
         <div className="email-inbox-error">
@@ -651,9 +757,7 @@ const EmailInbox = () => {
         </div>
       )}
 
-      {/* =====================================================
-          STATISTICS
-      ====================================================== */}
+      {/* STATISTICS */}
 
       <section className="email-inbox-stats">
         <div className="email-inbox-stat-card email-inbox-stat-total">
@@ -661,7 +765,6 @@ const EmailInbox = () => {
 
           <div className="email-inbox-stat-content">
             <span>Total Emails</span>
-
             <strong>{emails.length}</strong>
           </div>
         </div>
@@ -671,7 +774,6 @@ const EmailInbox = () => {
 
           <div className="email-inbox-stat-content">
             <span>Unread</span>
-
             <strong>{unreadCount}</strong>
           </div>
         </div>
@@ -681,15 +783,30 @@ const EmailInbox = () => {
 
           <div className="email-inbox-stat-content">
             <span>With Attachments</span>
-
             <strong>{attachmentCount}</strong>
+          </div>
+        </div>
+
+        <div className="email-inbox-stat-card">
+          <div className="email-inbox-stat-icon">ℹ</div>
+
+          <div className="email-inbox-stat-content">
+            <span>Info</span>
+            <strong>{infoCount}</strong>
+          </div>
+        </div>
+
+        <div className="email-inbox-stat-card">
+          <div className="email-inbox-stat-icon">📅</div>
+
+          <div className="email-inbox-stat-content">
+            <span>Bookings</span>
+            <strong>{bookingsCount}</strong>
           </div>
         </div>
       </section>
 
-      {/* =====================================================
-          INBOX PANEL
-      ====================================================== */}
+      {/* INBOX PANEL */}
 
       <section className="email-inbox-panel">
         <div className="email-inbox-panel-header">
@@ -709,9 +826,7 @@ const EmailInbox = () => {
           </span>
         </div>
 
-        {/* ===================================================
-            TOOLBAR
-        ==================================================== */}
+        {/* TOOLBAR */}
 
         <div className="email-inbox-toolbar">
           <div className="email-inbox-search">
@@ -732,43 +847,27 @@ const EmailInbox = () => {
           </div>
 
           <div className="email-inbox-filters">
-            <button
-              type="button"
-              className={filter === 'all' ? 'active' : ''}
-              onClick={() => setFilter('all')}
-            >
-              All
-            </button>
-
-            <button
-              type="button"
-              className={filter === 'unread' ? 'active' : ''}
-              onClick={() => setFilter('unread')}
-            >
-              Unread
-            </button>
-
-            <button
-              type="button"
-              className={filter === 'read' ? 'active' : ''}
-              onClick={() => setFilter('read')}
-            >
-              Read
-            </button>
-
-            <button
-              type="button"
-              className={filter === 'attachments' ? 'active' : ''}
-              onClick={() => setFilter('attachments')}
-            >
-              Attachments
-            </button>
+            {[
+              ['all', 'All'],
+              ['unread', 'Unread'],
+              ['read', 'Read'],
+              ['attachments', 'Attachments'],
+              ['info', 'Info'],
+              ['bookings', 'Bookings'],
+            ].map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                className={filter === value ? 'active' : ''}
+                onClick={() => setFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
 
-        {/* ===================================================
-            EMAIL LIST
-        ==================================================== */}
+        {/* EMAIL LIST */}
 
         {filteredEmails.length === 0 ? (
           <div className="email-inbox-empty">
@@ -811,6 +910,8 @@ const EmailInbox = () => {
                   <div className="email-inbox-item-meta">
                     <span>{email.email || '-'}</span>
 
+                    <span>{email.mailbox === 'bookings' ? 'BOOKINGS' : 'INFO'}</span>
+
                     {email.attachments.length > 0 && (
                       <span className="email-inbox-attachment-count">
                         📎 {email.attachments.length}
@@ -830,17 +931,11 @@ const EmailInbox = () => {
         )}
       </section>
 
-      {/* =====================================================
-          CUSTOMER EMAIL MODAL
-      ====================================================== */}
+      {/* CUSTOMER EMAIL MODAL */}
 
       {selectedEmail && (
         <div className="email-inbox-modal-overlay" onClick={closeEmail}>
           <div className="email-inbox-modal" onClick={(event) => event.stopPropagation()}>
-            {/* =================================================
-                MODAL HEADER
-            ================================================= */}
-
             <div className="email-inbox-modal-header">
               <div>
                 <span className="email-inbox-panel-eyebrow">CUSTOMER EMAIL</span>
@@ -858,9 +953,7 @@ const EmailInbox = () => {
               </button>
             </div>
 
-            {/* =================================================
-                SENDER
-            ================================================= */}
+            {/* SENDER */}
 
             <div className="email-inbox-sender">
               <div className="email-inbox-avatar large">
@@ -874,18 +967,13 @@ const EmailInbox = () => {
 
                 <span>{formatDateTime(selectedEmail.createdAt)}</span>
 
-                <span>
-                  To:{' '}
-                  {selectedEmail.mailbox === 'bookings'
-                    ? 'bookings@greensshuttle.co.za'
-                    : 'info@greensshuttle.co.za'}
-                </span>
+                <span>Mailbox: {selectedEmail.mailbox === 'bookings' ? 'Bookings' : 'Info'}</span>
+
+                <span>To: {getMailboxAddress(selectedEmail.mailbox)}</span>
               </div>
             </div>
 
-            {/* =================================================
-                MESSAGE
-            ================================================= */}
+            {/* MESSAGE */}
 
             <div className="email-inbox-message">
               <span className="email-inbox-panel-eyebrow">MESSAGE</span>
@@ -895,9 +983,7 @@ const EmailInbox = () => {
               </div>
             </div>
 
-            {/* =================================================
-                ATTACHMENTS
-            ================================================= */}
+            {/* ATTACHMENTS */}
 
             <div className="email-inbox-attachments">
               <span className="email-inbox-panel-eyebrow">ATTACHMENTS</span>
@@ -905,7 +991,9 @@ const EmailInbox = () => {
               {selectedEmail.attachments.length > 0 ? (
                 <div className="email-inbox-attachment-list">
                   {selectedEmail.attachments.map((attachment, index) => {
-                    const attachmentKey = attachment.id || `${selectedEmail.originalId}-${index}`;
+                    const attachmentKey =
+                      attachment.id ||
+                      `${selectedEmail.mailbox}-${selectedEmail.originalId}-${index}`;
 
                     const isOpening = openingAttachment === attachmentKey;
 
@@ -933,9 +1021,7 @@ const EmailInbox = () => {
               )}
             </div>
 
-            {/* =================================================
-                ACTIONS
-            ================================================= */}
+            {/* ACTIONS */}
 
             <div className="email-inbox-modal-actions">
               <button
@@ -954,17 +1040,11 @@ const EmailInbox = () => {
         </div>
       )}
 
-      {/* =====================================================
-          REPLY MODAL
-      ====================================================== */}
+      {/* REPLY MODAL */}
 
       {replyEmail && (
         <div className="email-reply-overlay" onClick={closeReply}>
           <div className="email-reply-modal" onClick={(event) => event.stopPropagation()}>
-            {/* =================================================
-                REPLY HEADER
-            ================================================= */}
-
             <div className="email-reply-header">
               <div className="email-reply-heading">
                 <span className="email-reply-eyebrow">REPLY</span>
@@ -983,10 +1063,6 @@ const EmailInbox = () => {
               </button>
             </div>
 
-            {/* =================================================
-                REPLY FORM
-            ================================================= */}
-
             <form className="email-reply-form" onSubmit={sendReply}>
               {/* TO */}
 
@@ -998,6 +1074,21 @@ const EmailInbox = () => {
                     id="reply-to"
                     type="email"
                     value={getRecipientEmail(replyEmail)}
+                    readOnly
+                  />
+                </div>
+              </div>
+
+              {/* FROM */}
+
+              <div className="email-reply-field">
+                <label htmlFor="reply-from">From</label>
+
+                <div className="email-reply-input">
+                  <input
+                    id="reply-from"
+                    type="email"
+                    value={getMailboxAddress(replyEmail.mailbox)}
                     readOnly
                   />
                 </div>
@@ -1034,9 +1125,7 @@ const EmailInbox = () => {
                 />
               </div>
 
-              {/* =================================================
-                  ACTIONS
-              ================================================== */}
+              {/* ACTIONS */}
 
               <div className="email-reply-actions">
                 <button

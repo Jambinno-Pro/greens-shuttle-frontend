@@ -132,9 +132,9 @@ export default function Footer() {
             <span>© {new Date().getFullYear()} Greens Shuttle. All rights reserved.</span>
 
             <div className="footer-legal">
-              <Link to="/privacy">Privacy Policy</Link>
-
-              <Link to="/terms">Terms &amp; Conditions</Link>
+              <a href="https://jspcode.com" target="_blank" rel="noopener noreferrer">
+                Developed by JSPCode
+              </a>
             </div>
           </div>
         </div>
